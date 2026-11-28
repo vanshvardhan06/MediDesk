@@ -1,140 +1,194 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import QRCode from "qrcode";
-import Navbar from "./components/Navbar.jsx";
-import PatientHistoryPanel from "./components/PatientHistoryPanel.jsx";
-import PrescriptionBuilder from "./components/PrescriptionBuilder.jsx";
-import PrintableParchi from "./components/PrintableParchi.jsx";
-import ReceptionView from "./components/ReceptionView.jsx";
-import { patientApi, prescriptionApi } from "./services/api.js";
+import React, { useState, useEffect } from 'react';
+import Navbar from './components/Navbar';
+import ReceptionView from './components/ReceptionView';
+import PatientHistoryPanel from './components/PatientHistoryPanel';
+import PrescriptionBuilder from './components/PrescriptionBuilder';
+import PrintableParchi from './components/PrintableParchi';
+import { initialPatients, diseaseTemplates } from './data/mockData';
+
+const API_BASE = 'http://localhost:5000/api';
 
 export default function App() {
-  const [role, setRole] = useState("Doctor");
-  const [queue, setQueue] = useState([]);
-  const [patient, setPatient] = useState(null);
-  const [prescription, setPrescription] = useState(null);
-  const [repeatPrescription, setRepeatPrescription] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState("");
-  const [visit, setVisit] = useState(null);
-  const [qrDataUrl, setQrDataUrl] = useState("");
+  // RBAC Role: 'doctor' or 'reception'
+  const [role, setRole] = useState('doctor');
 
-  const refreshQueue = useCallback(async () => {
-    try {
-      setQueue(await patientApi.queue());
-    } catch {
-      setNotice("Backend is unavailable; start it from the backend folder.");
-    }
+  // Offline-first local state (syncs with SQLite backend when running)
+  const [patients, setPatients] = useState(initialPatients);
+  const [selectedPatientId, setSelectedPatientId] = useState(initialPatients[0]?.id || null);
+
+  // Active Prescription State (shared between HistoryPanel Repeat-Rx, Builder & Parchi)
+  const [diagnosis, setDiagnosis] = useState('');
+  const [medicines, setMedicines] = useState([]);
+  const [notes, setNotes] = useState('');
+  const [showPrintModal, setShowPrintModal] = useState(false);
+
+  const selectedPatient = patients.find((p) => p.id === selectedPatientId) || null;
+
+  // Load patients from SQLite Backend on startup (falls back gracefully to mockData)
+  useEffect(() => {
+    fetch(`${API_BASE}/patients`)
+      .then((res) => (res.ok ? res.json() : Promise.reject()))
+      .then((data) => {
+        if (Array.isArray(data) && data.length > 0) {
+          setPatients(data);
+          setSelectedPatientId(data[0].id);
+        }
+      })
+      .catch(() => {
+        console.log('Running in standalone offline demo mode');
+      });
   }, []);
 
-  useEffect(() => {
-    refreshQueue();
-  }, [refreshQueue]);
+  // When switching patient, load their latest draft or clear builder
+  const handleSelectPatient = (patientId) => {
+    setSelectedPatientId(patientId);
+    setDiagnosis('');
+    setMedicines([]);
+    setNotes('');
+  };
 
-  const queueCount = useMemo(() => queue.filter((item) => item.status !== "Completed").length, [queue]);
-
-  async function registerPatient(data) {
-    setBusy(true);
-    setNotice("");
-    try {
-      const result = await patientApi.register(data);
-      setQueue((current) => [result.visit, ...current]);
-      setPatient(result.patient);
-      setVisit(result.visit);
-      setNotice(`Patient registered. Queue token #${result.visit.token}.`);
-      return result;
-    } catch {
-      setNotice("Could not register patient. Check the API connection and entered details.");
-      return null;
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function savePrescription(data) {
-    setBusy(true);
-    setNotice("");
-    try {
-      const result = await prescriptionApi.save({ patientId: patient.id, visitId: visit?.id, ...data });
-      setPrescription(data);
-      setVisit(result.visit);
-      setNotice("Prescription saved.");
-      await refreshQueue();
-    } catch {
-      setNotice("Could not save prescription. Register/select a visit and check the API connection.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function repeatRx(item) {
-    const next = {
-      diagnosis: item.diagnosis || "",
-      medicines: item.medicines || [],
-      instructions: item.instructions || "",
+  // Receptionist: Register Walk-in Patient & Generate Token
+  const handleRegisterPatient = async (newPatientData) => {
+    const newEntry = {
+      ...newPatientData,
+      id: `PT-${100 + patients.length + 1}`,
+      token: patients.length + 1,
+      status: 'Waiting',
+      visits: [],
     };
-    setRepeatPrescription(next);
-    setPrescription(next);
-    setNotice("Prescription loaded. Review it before saving.");
-  }
 
-  async function printPrescription(draft) {
+    setPatients((prev) => [...prev, newEntry]);
+    setSelectedPatientId(newEntry.id);
+
     try {
-      const code = await QRCode.toDataURL(JSON.stringify({ patientId: patient.id, visitId: visit?.id || null }));
-      setPrescription(draft);
-      setQrDataUrl(code);
-      window.requestAnimationFrame(() => window.print());
+      await fetch(`${API_BASE}/patients/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newEntry),
+      });
     } catch {
-      setNotice("Could not generate the prescription QR code.");
+      // Saved locally in state even if backend server is offline
     }
-  }
+  };
+
+  // 1-Click Repeat Rx from Past Visit History
+  const handleRepeatPrescription = (pastVisit) => {
+    setDiagnosis(pastVisit.diagnosis || '');
+    setMedicines(pastVisit.medicines ? [...pastVisit.medicines] : []);
+    setNotes(pastVisit.notes || '');
+  };
+
+  // Doctor: Save Prescription, Mark Visit Completed & Open Print View
+  const handleSaveAndPrint = async () => {
+    if (!selectedPatient) return;
+
+    const newVisit = {
+      visitId: `RX-${Date.now().toString().slice(-5)}`,
+      date: new Date().toLocaleDateString('en-IN', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      }),
+      diagnosis: diagnosis || 'General OPD Consultation',
+      medicines,
+      notes,
+    };
+
+    // Update local state immediately (<10ms offline UX)
+    setPatients((prev) =>
+      prev.map((p) =>
+        p.id === selectedPatient.id
+          ? {
+              ...p,
+              status: 'Completed',
+              visits: [newVisit, ...(p.visits || [])],
+            }
+          : p
+      )
+    );
+
+    setShowPrintModal(true);
+
+    // Sync to local SQLite backend
+    try {
+      await fetch(`${API_BASE}/prescriptions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          patientId: selectedPatient.id,
+          visit: newVisit,
+        }),
+      });
+    } catch {
+      // Handled offline
+    }
+  };
+
+  const waitingCount = patients.filter((p) => p.status === 'Waiting').length;
 
   return (
-    <div className="min-h-screen">
-      <Navbar role={role} onRoleChange={setRole} queueCount={queueCount} />
-      <main className="mx-auto max-w-7xl space-y-5 px-5 py-6">
-        {notice && <p className="rounded-lg bg-cyan-50 px-4 py-3 text-sm text-[#005d76]" role="status">{notice}</p>}
-        <div className="grid items-start gap-5 lg:grid-cols-2">
-          {role === "Reception" ? (
-            <ReceptionView queue={queue} onRegister={registerPatient} busy={busy} />
-          ) : (
-            <PatientHistoryPanel
-              onSelect={(selected) => {
-                setPatient(selected);
-                setVisit(null);
-                setPrescription(null);
-                setRepeatPrescription(null);
-              }}
-              onRepeat={repeatRx}
-            />
-          )}
-          {role === "Doctor" && (
-            <PrescriptionBuilder
-              key={`${patient?.id || "none"}-${repeatPrescription?.diagnosis || ""}`}
-              patient={patient}
-              initialPrescription={repeatPrescription}
-              onSave={savePrescription}
-              onPrint={printPrescription}
-              busy={busy}
-            />
-          )}
-        </div>
-        {role === "Doctor" && (
-          <div className="panel">
-            <h2 className="mb-3 text-lg font-bold">Today&apos;s queue</h2>
-            {queue.length === 0 ? <p className="text-sm text-slate-500">No patients currently in queue.</p> : (
-              <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {queue.map((item) => (
-                  <li className="rounded-lg bg-slate-50 p-3 text-sm" key={item.id}>
-                    <strong className="mr-2 text-[#007C9E]">#{item.token}</strong>{item.name}
-                    <span className="ml-2 text-slate-500">{item.status}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
+    <div className="min-h-screen flex flex-col bg-slate-50">
+      {/* Top Apollo-Themed Navigation Bar (Radhika) */}
+      <Navbar
+        role={role}
+        setRole={setRole}
+        waitingCount={waitingCount}
+        totalCount={patients.length}
+      />
+
+      {/* Main Edge-to-Edge Workspace */}
+      <main className="flex-1 w-full max-w-[1600px] mx-auto p-3 md:p-4">
+        {role === 'reception' ? (
+          /* Compounder / Receptionist View (Radhika) */
+          <ReceptionView
+            patients={patients}
+            onRegisterPatient={handleRegisterPatient}
+            onSelectPatient={(id) => {
+              handleSelectPatient(id);
+              setRole('doctor');
+            }}
+          />
+        ) : (
+          /* Doctor OPD Dual-Pane Console (Radhika + Yash) */
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 h-full">
+            {/* Left Pane (4 Cols): Queue, 1-Sec Phone Search, Vitals & Past Slips */}
+            <div className="lg:col-span-4">
+              <PatientHistoryPanel
+                patients={patients}
+                selectedPatient={selectedPatient}
+                onSelectPatient={handleSelectPatient}
+                onRepeatRx={handleRepeatPrescription}
+              />
+            </div>
+
+            {/* Right Pane (8 Cols): 1-Click Templates, Allergy Safety & Rx Builder */}
+            <div className="lg:col-span-8">
+              <PrescriptionBuilder
+                patient={selectedPatient}
+                templates={diseaseTemplates}
+                diagnosis={diagnosis}
+                setDiagnosis={setDiagnosis}
+                medicines={medicines}
+                setMedicines={setMedicines}
+                notes={notes}
+                setNotes={setNotes}
+                onSaveAndPrint={handleSaveAndPrint}
+              />
+            </div>
           </div>
         )}
       </main>
-      <PrintableParchi patient={patient} prescription={prescription} qrDataUrl={qrDataUrl} />
+
+      {/* Printable A4 Letterhead Parchi Modal (Yash) */}
+      {showPrintModal && selectedPatient && (
+        <PrintableParchi
+          patient={selectedPatient}
+          diagnosis={diagnosis}
+          medicines={medicines}
+          notes={notes}
+          onClose={() => setShowPrintModal(false)}
+        />
+      )}
     </div>
   );
 }
